@@ -9,9 +9,7 @@ defmodule Snowflex.Transport.Http do
 
   ### Required Options
   * `:account_name` - Your Snowflake account identifier (e.g., "my-org-my-account")
-  * `:username` - Your Snowflake username
-  * `:private_key_path` - Path to your private key file (PEM format)
-  * `:public_key_fingerprint` - Fingerprint of your public key
+  * `:pat_token` - Value of personal access token
 
   ### Optional Options
   * `:database` - Default database to use
@@ -19,7 +17,6 @@ defmodule Snowflex.Transport.Http do
   * `:warehouse` - Default warehouse to use
   * `:role` - Default role to use
   * `:timeout` - Query timeout in milliseconds (default: 45 seconds)
-  * `:token_lifetime` - JWT token lifetime in milliseconds (default: 10 minutes)
   * `:private_key_password` - Password for the private key (if encrypted)
   * `:async_poll_interval` - Interval in milliseconds to poll for async execution status (default: 1000)
   * `:max_retries` - Maximum retry attempts for rate limits (default: 3)
@@ -52,15 +49,12 @@ defmodule Snowflex.Transport.Http do
     adapter: Snowflex,
     transport: Snowflex.Transport.Http,
     account_name: "my-org-my-account",
-    username: "my_user",
-    private_key_path: "/path/to/key.pem",
-    public_key_fingerprint: "abc123...",
+    pat_token: "some_token",
     database: "MY_DB",
     schema: "MY_SCHEMA",
     warehouse: "MY_WH",
     role: "MY_ROLE",
     timeout: :timer.seconds(30),
-    token_lifetime: :timer.minutes(15),
     # Retry configuration
     max_retries: 3,
     retry_base_delay: :timer.seconds(1),
@@ -78,26 +72,21 @@ defmodule Snowflex.Transport.Http do
 
   require Logger
 
-  @default_token_lifetime :timer.minutes(10)
   @default_timeout :timer.seconds(45)
   defmodule State do
     @moduledoc false
-    @derive {Inspect, except: [:private_key, :private_key_password]}
+    @derive {Inspect, except: [:pat_token]}
 
     defstruct [
       :account_name,
-      :username,
-      :private_key,
-      :private_key_password,
+      :pat_token,
       :timeout,
-      :token_lifetime,
       :current_statement,
       :current_partition,
       :database,
       :schema,
       :warehouse,
       :role,
-      :public_key_fingerprint,
       :result_metadata,
       :async_poll_interval,
       :max_retries,
@@ -108,18 +97,14 @@ defmodule Snowflex.Transport.Http do
 
     @type t :: %__MODULE__{
             account_name: String.t(),
-            username: String.t(),
-            private_key: String.t(),
-            private_key_password: String.t() | nil,
+            pat_token: String.t(),
             timeout: integer(),
-            token_lifetime: integer(),
             current_statement: String.t() | nil,
             current_partition: integer() | nil,
             database: String.t() | nil,
             schema: String.t() | nil,
             warehouse: String.t() | nil,
             role: String.t() | nil,
-            public_key_fingerprint: String.t() | nil,
             result_metadata: map() | nil,
             async_poll_interval: non_neg_integer(),
             max_retries: non_neg_integer(),
@@ -193,8 +178,7 @@ defmodule Snowflex.Transport.Http do
   @impl GenServer
   def init(opts) do
     with {:ok, validated_opts} <- validate_opts(opts),
-         {:ok, private_key} <- read_private_key(validated_opts),
-         {:ok, state} <- init_state(validated_opts, private_key) do
+         {:ok, state} <- init_state(validated_opts) do
       check_connection(state)
     end
   end
@@ -395,7 +379,7 @@ defmodule Snowflex.Transport.Http do
   # Init/Config Helpers
   defp validate_opts(opts) do
     Enum.reduce_while(
-      [:account_name, :username, :private_key_path, :public_key_fingerprint],
+      [:account_name, :pat_token],
       {:ok, opts},
       fn
         key, validated_opts ->
@@ -410,17 +394,13 @@ defmodule Snowflex.Transport.Http do
     )
   end
 
-  defp init_state(validated_opts, private_key) do
+  defp init_state(validated_opts) do
     {:ok,
      %State{
        account_name: Keyword.fetch!(validated_opts, :account_name),
-       username: Keyword.fetch!(validated_opts, :username),
-       public_key_fingerprint: Keyword.fetch!(validated_opts, :public_key_fingerprint),
-       private_key: private_key,
-       private_key_password: Keyword.get(validated_opts, :private_key_password, ~c""),
+       pat_token: Keyword.fetch!(validated_opts, :pat_token),
        current_statement: nil,
        timeout: Keyword.get(validated_opts, :timeout, @default_timeout),
-       token_lifetime: Keyword.get(validated_opts, :token_lifetime, @default_token_lifetime),
        database: Keyword.get(validated_opts, :database),
        schema: Keyword.get(validated_opts, :schema),
        warehouse: Keyword.get(validated_opts, :warehouse),
@@ -443,75 +423,17 @@ defmodule Snowflex.Transport.Http do
     end
   end
 
-  defp read_private_key(validated_opts) do
-    path = Keyword.fetch!(validated_opts, :private_key_path)
-
-    case File.read(path) do
-      {:ok, key} ->
-        {:ok, key}
-
-      {:error, reason} ->
-        {:stop, %Error{message: "Failed to read private key: #{inspect(reason)}"}}
-    end
-  end
-
-  # Token helpers
-
-  defp generate_token(state) do
-    now = System.system_time(:second)
-    expires_at = now + state.token_lifetime
-
-    account_id = prepare_account_name_for_jwt(state.account_name)
-    username = String.upcase(state.username)
-
-    [pem_entry] = :public_key.pem_decode(state.private_key)
-    private_key = :public_key.pem_entry_decode(pem_entry, state.private_key_password)
-    jwk = JWK.from_key(private_key)
-
-    claims = %{
-      "iss" => "#{account_id}.#{username}.SHA256:#{state.public_key_fingerprint}",
-      "sub" => "#{account_id}.#{username}",
-      "iat" => now,
-      "exp" => expires_at
-    }
-
-    jws = %{"alg" => "RS256"}
-    jwt = JWT.sign(jwk, jws, claims)
-    {_, token} = JWS.compact(jwt)
-
-    token
-  end
-
-  defp prepare_account_name_for_jwt(raw_account) do
-    account =
-      if String.contains?(raw_account, ".global") do
-        case String.split(raw_account, "-", parts: 2) do
-          [account_id | _] -> account_id
-          _ -> raw_account
-        end
-      else
-        case String.split(raw_account, ".", parts: 2) do
-          [account_id | _] -> account_id
-          _ -> raw_account
-        end
-      end
-
-    String.upcase(account)
-  end
-
-  # HTTP
-
   defp build_req_client(state) do
     base_url = "https://#{state.account_name}.snowflakecomputing.com"
 
     Req.new(
       base_url: base_url,
       headers: [
-        {"Authorization", "Bearer #{generate_token(state)}"},
+        {"Authorization", "Bearer #{state.pat_token}"},
         {"Content-Type", "application/json"},
         {"Accept", "application/json"},
         {"User-Agent", "snowflex/#{snowflex_version()}"},
-        {"X-Snowflake-Authorization-Token-Type", "KEYPAIR_JWT"}
+        {"X-Snowflake-Authorization-Token-Type", "PROGRAMMATIC_ACCESS_TOKEN"}
       ],
       retry: :safe_transient,
       retry_delay: fn attempt ->
